@@ -1,8 +1,10 @@
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty, Queue
 import re
+import threading
 from urllib import error, request
 
 from analysis_logger import log_llm_output
@@ -54,7 +56,7 @@ def send_ollama_message(prompt, task_name):
     parsed = json.loads(response_body)
     return parsed.get("response", "")
 
-
+# This file contains code to send requests to an LLM to analyze source code files, and to log the responses.
 def _extract_json_object(text):
     text = text.strip()
     if text.startswith("{"):
@@ -67,7 +69,7 @@ def _extract_json_object(text):
     raise ValueError("Could not find JSON object in LLM response")
 
 
-def identify_methods_in_file(file_path):
+def llm_identify_methods_in_file(file_path):
     repo_root = Path(__file__).resolve().parent.parent
     path = Path(file_path)
 
@@ -89,6 +91,7 @@ def identify_methods_in_file(file_path):
     return send_ollama_message(prompt, f"identify_methods_in_file:{relative_path}")
 
 
+# This will get the repo structure so the LLM can identify test files first.
 def _build_repo_structure(repo_root):
     lines = []
     root_name = repo_root.name
@@ -165,6 +168,37 @@ def run_pre_concurrency_analysis():
         )
         return []
 
+# This specifies one worker action: analyze one file and log the response.
+def llm_file_analysis(file_path, thread_index):
+    threading.current_thread().name = f"thread_{thread_index}"
+    file_name = str(file_path)
+
+    try:
+        result = llm_identify_methods_in_file(file_path)
+        log_llm_output(
+            task_name="identify_methods_in_file",
+            model_name=OLLAMA_MODEL,
+            prompt=f"Extract methods from file: {file_name}",
+            response=result,
+        )
+    except Exception as exc:
+        log_llm_output(
+            task_name="identify_methods_in_file",
+            model_name=OLLAMA_MODEL,
+            prompt=f"Extract methods from file: {file_name}",
+            error_message=str(exc),
+        )
+
+
+def _worker_loop(work_queue, thread_index):
+    while True:
+        try:
+            file_path = work_queue.get_nowait()
+        except Empty:
+            return
+
+        llm_file_analysis(file_path, thread_index)
+
 
 # This code will concurrently send requests to an LLM, each with a file and a prompt, and will log the response.
 def run_concurrently(files):
@@ -177,29 +211,19 @@ def run_concurrently(files):
         )
         return
 
-    with ThreadPoolExecutor(max_workers=min(len(files), 8)) as executor:
-        futures = {
-            executor.submit(identify_methods_in_file, file_path): str(file_path)
-            for file_path in files
-        }
+    work_queue = Queue()
+    for file_path in files:
+        work_queue.put(file_path)
 
-        for future in as_completed(futures):
-            file_name = futures[future]
-            try:
-                result = future.result()
-                log_llm_output(
-                    task_name="identify_methods_in_file",
-                    model_name=OLLAMA_MODEL,
-                    prompt=f"Extract methods from file: {file_name}",
-                    response=result,
-                )
-            except Exception as exc:
-                log_llm_output(
-                    task_name="identify_methods_in_file",
-                    model_name=OLLAMA_MODEL,
-                    prompt=f"Extract methods from file: {file_name}",
-                    error_message=str(exc),
-                )
+    worker_count = min(len(files), 8)
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="thread") as executor:
+        futures = [
+            executor.submit(_worker_loop, work_queue, thread_index)
+            for thread_index in range(1, worker_count + 1)
+        ]
+
+        for future in futures:
+            future.result()
 
 
 if __name__ == "__main__":

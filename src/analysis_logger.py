@@ -68,6 +68,20 @@ def _get_or_create_run_log_path():
             next_index += 1
 
 
+def get_current_run_index():
+    """
+    Return the numeric run index associated with the current process log file.
+
+    The value matches the ``n`` in ``.analysis/log_n`` and is stable for the
+    lifetime of the process.
+    """
+    with _log_lock:
+        log_path = _get_or_create_run_log_path()
+
+    suffix = log_path.name[4:]
+    return int(suffix)
+
+
 def _finalize_run_log():
     global _is_finalized
 

@@ -22,13 +22,35 @@ from InstrumentationStep3 import (
     write_results,
 )
 
+"""
+The flow is generally something like this:
+
+- First, we statically get the repo structure and get all of the file names.
+- We feed that into an llm prompt and ask it to identify the test files
+    - we will put those test files in a pool
+
+- Then we start up min (8, num_files) threads
+    - each thread will do the following:
+    - It will take a test file from a pool, and prompt an LLM to do 3 things:
+        - select methods that would be valuable to instrument
+        - select statements within those methods to instrument (put logging statements around them)
+        - Generate the modified file with the instrumentation specified. Put these files a separate .results/instrumented directory and put copies of the original in .results/original directory.
+
+In total, the LLM calls are as follows:
+- 1 to get the test files / files of interest
+- 3 For each file 
+	- 1 prompt to select methods
+	- 1 prompt to select statements within those methods
+	- 1 prompt to generate teh instrumented code
+"""
+
 OLLAMA_CLOUD_URL = os.getenv("OLLAMA_CLOUD_URL", "https://ollama.com/api/generate")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "glm-5:cloud")
 OLLAMA_API_KEY_ENV_VAR = "OLLAMA_API_KEY"
 REQUEST_TIMEOUT_SECONDS = 600
 STRUCTURE_PREVIEW_LIMIT = 2000
 
-# Debug shortcut: set to True to run method extraction on TokenQueueTest.java only.
+# Debug shortcut: set to True to run method extraction on PositionTest.java only.
 TOKEN_QUEUE_ONLY = False
 
 # When True, the LLM is explicitly instructed that it must return at least one method to instrument.
@@ -174,242 +196,6 @@ def get_ollama_api_key():
         )
     return api_key
 
-def send_ollama_message(prompt, task_name):
-    """
-    Send a prompt to the Ollama cloud model and return the response text.
-
-    Args:
-        prompt: The text prompt to send to the model.
-        task_name: A human-readable label used in error messages to identify the calling task.
-
-    Returns:
-        The model's response string.
-
-    Raises:
-        RuntimeError: On HTTP errors, network errors, or any other unexpected failure.
-    """
-    llm = get_langchain_ollama_llm()
-    try:
-        return llm.invoke(prompt)
-    except error.HTTPError as exc:
-        details = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"{task_name} failed with HTTP {exc.code}: {details}") from exc
-    except error.URLError as exc:
-        raise RuntimeError(f"{task_name} could not reach Ollama: {exc}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"{task_name} failed with unexpected error: {exc}") from exc
-
-def _extract_json_object(text):
-    """
-    Extract the first JSON object from an arbitrary text string.
-
-    LLM responses often include prose or markdown fences around the JSON payload.
-    This function strips that wrapper and returns only the raw JSON object string.
-
-    Args:
-        text: Raw text that contains (or is) a JSON object.
-
-    Returns:
-        A string containing the JSON object.
-
-    Raises:
-        ValueError: If no JSON object can be found in the input text.
-    """
-    text = text.strip()
-    if text.startswith("{"):
-        return text
-
-    match = re.search(r"\{[\s\S]*\}", text)
-    if match:
-        return match.group(0)
-
-    raise ValueError("Could not find JSON object in LLM response")
-
-def llm_identify_methods_in_file(file_path):
-    """
-    Ask the LLM to identify high-priority methods in a Java source file.
-
-    Reads the file at ``file_path``, builds a prompt via METHOD_EXTRACTION_PROMPT,
-    and invokes the LangChain LLM chain. Returns the raw response string from the
-    model, which should be a JSON object matching the schema
-    ``{"file": str, "methods": [str]}``.
-
-    Args:
-        file_path: Absolute or relative path to the Java file to analyse.
-
-    Returns:
-        The raw LLM response string (expected to contain a JSON object).
-    """
-    repo_root = Path(__file__).resolve().parent.parent
-    path = Path(file_path)
-
-    try:
-        relative_path = path.relative_to(repo_root)
-    except ValueError:
-        relative_path = path
-
-    file_contents = path.read_text(encoding="utf-8", errors="replace")
-    prompt_chain = METHOD_EXTRACTION_PROMPT | get_langchain_ollama_llm()
-    return prompt_chain.invoke(
-        {
-            "relative_path": str(relative_path),
-            "file_contents": file_contents,
-        }
-    )
-
-def llm_identify_statements_in_methods(file_path, methods):
-    """
-    Ask the LLM to select instrumentation points inside each of the given methods.
-
-    For each method in ``methods``, the LLM chooses at least one statement and
-    returns its 1-based line number together with the exact statement text.
-    The raw response should match the schema
-    ``{"file": str, "plans": [{"method": str, "line_number": int, "target_statement": str}]}``.
-
-    Args:
-        file_path: Absolute or relative path to the Java file that contains the methods.
-        methods: List of method name strings previously identified by the LLM.
-
-    Returns:
-        The raw LLM response string (expected to contain a JSON object).
-    """
-    repo_root = Path(__file__).resolve().parent.parent
-    path = Path(file_path)
-
-    try:
-        relative_path = path.relative_to(repo_root)
-    except ValueError:
-        relative_path = path
-
-    file_contents = path.read_text(encoding="utf-8", errors="replace")
-    prompt_chain = STATEMENT_SELECTION_PROMPT | get_langchain_ollama_llm()
-    return prompt_chain.invoke(
-        {
-            "relative_path": str(relative_path),
-            "methods_json": json.dumps(methods),
-            "file_contents": file_contents,
-        }
-    )
-
-def _parse_methods_from_response(response):
-    """
-    Parse and normalise the list of method names from an LLM method-extraction response.
-
-    Extracts the JSON object from the raw response text and returns the ``methods``
-    array as a list of stripped, non-empty strings. Returns an empty list if the
-    field is missing or is not a list.
-
-    Args:
-        response: Raw text response from the LLM (may include markdown fencing).
-
-    Returns:
-        A list of method name strings. May be empty if the LLM found no methods.
-    """
-    parsed = json.loads(_extract_json_object(response))
-    methods = parsed.get("methods", [])
-    if not isinstance(methods, list):
-        return []
-
-    normalized = []
-    for method in methods:
-        if isinstance(method, str) and method.strip():
-            normalized.append(method.strip())
-
-    return normalized
-
-def _parse_instrumentation_plan(response):
-    """
-    Parse the instrumentation plan from an LLM statement-selection response.
-
-    Extracts the JSON object from the raw response text and returns the
-    ``plans`` array. Each element should be a dict with keys
-    ``method``, ``line_number``, and ``target_statement``. Returns an empty
-    list if the field is missing or is not a list. For backward compatibility,
-    also accepts ``instrumentation_plan``.
-
-    Args:
-        response: Raw text response from the LLM (may include markdown fencing).
-
-    Returns:
-        A list of dicts representing the instrumentation plan. May be empty.
-    """
-    parsed = json.loads(_extract_json_object(response))
-    plan = parsed.get("plans")
-    if plan is None:
-        plan = parsed.get("instrumentation_plan", [])
-    if not isinstance(plan, list):
-        return []
-
-    return plan
-
-def _build_repo_structure(repo_root):
-    """
-    Build a human-readable directory-tree string for the given repository root.
-
-    Walks the directory tree under ``repo_root`` and formats it as an indented
-    listing. Output is capped at STRUCTURE_PREVIEW_LIMIT lines to avoid
-    exceeding LLM context limits.
-
-    Args:
-        repo_root: A Path object pointing to the root of the repository.
-
-    Returns:
-        A newline-joined string representing the directory tree.
-    """
-    lines = []
-    root_name = repo_root.name
-
-    for current_dir, dir_names, file_names in os.walk(repo_root):
-        relative = Path(current_dir).relative_to(repo_root)
-        depth = len(relative.parts)
-        indent = "  " * depth
-
-        if depth == 0:
-            lines.append(f"{root_name}/")
-        else:
-            lines.append(f"{indent}{Path(current_dir).name}/")
-
-        dir_names.sort()
-        file_names.sort()
-
-        for file_name in file_names:
-            lines.append(f"{indent}  {file_name}")
-
-        if len(lines) >= STRUCTURE_PREVIEW_LIMIT:
-            lines.append("  ... (truncated)")
-            break
-
-    return "\n".join(lines)
-
-def identify_jsoup_test_files_with_llm():
-    """
-    Use the LLM to identify test files in the jsoup-working repository.
-
-    Builds a directory-tree preview of the jsoup-working folder, sends it to
-    the LLM via TEST_FILE_IDENTIFICATION_PROMPT, and returns the raw response.
-    The response is expected to be a JSON object with the schema
-    ``{"test_files": [str], "test_classes": [str]}``.
-
-    Returns:
-        The raw LLM response string.
-
-    Raises:
-        RuntimeError: If the jsoup-working directory does not exist.
-    """
-    repo_root = Path(__file__).resolve().parent.parent
-    jsoup_repo_path = repo_root / "jsoup-working"
-
-    if not jsoup_repo_path.exists():
-        raise RuntimeError(f"Could not find repository path: {jsoup_repo_path}")
-
-    structure = _build_repo_structure(jsoup_repo_path)
-    prompt_chain = TEST_FILE_IDENTIFICATION_PROMPT | get_langchain_ollama_llm()
-    return prompt_chain.invoke(
-        {
-            "structure": structure,
-        }
-    )
-
 def run_pre_concurrency_analysis():
     """
     Run the pre-concurrency LLM step to discover jsoup test files.
@@ -543,26 +329,6 @@ def llm_file_analysis(file_path, thread_index):
             error_message=str(exc),
         )
 
-def _worker_loop(work_queue, thread_index):
-    """
-    Continuously dequeue and analyse files until the work queue is empty.
-
-    Calls llm_file_analysis() for each file dequeued. Returns as soon as the
-    queue raises Empty, signalling that all work has been claimed.
-
-    Args:
-        work_queue: A Queue containing file Path objects to process.
-        thread_index: Integer index passed through to llm_file_analysis for
-            thread-labelling purposes.
-    """
-    while True:
-        try:
-            file_path = work_queue.get_nowait()
-        except Empty:
-            return
-
-        llm_file_analysis(file_path, thread_index)
-
 def run_concurrently(files):
     """
     Process a list of Java files concurrently using a thread pool.
@@ -597,9 +363,269 @@ def run_concurrently(files):
         for future in futures:
             future.result()
 
+def _worker_loop(work_queue, thread_index):
+    """
+    Continuously dequeue and analyse files until the work queue is empty.
+
+    Calls llm_file_analysis() for each file dequeued. Returns as soon as the
+    queue raises Empty, signalling that all work has been claimed.
+
+    Args:
+        work_queue: A Queue containing file Path objects to process.
+        thread_index: Integer index passed through to llm_file_analysis for
+            thread-labelling purposes.
+    """
+    while True:
+        try:
+            file_path = work_queue.get_nowait()
+        except Empty:
+            return
+
+        llm_file_analysis(file_path, thread_index)
+
+def send_ollama_message(prompt, task_name):
+    """
+    Send a prompt to the Ollama cloud model and return the response text.
+
+    Args:
+        prompt: The text prompt to send to the model.
+        task_name: A human-readable label used in error messages to identify the calling task.
+
+    Returns:
+        The model's response string.
+
+    Raises:
+        RuntimeError: On HTTP errors, network errors, or any other unexpected failure.
+    """
+    llm = get_langchain_ollama_llm()
+    try:
+        return llm.invoke(prompt)
+    except error.HTTPError as exc:
+        details = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{task_name} failed with HTTP {exc.code}: {details}") from exc
+    except error.URLError as exc:
+        raise RuntimeError(f"{task_name} could not reach Ollama: {exc}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"{task_name} failed with unexpected error: {exc}") from exc
+
+def identify_jsoup_test_files_with_llm():
+    """
+    Use the LLM to identify test files in the jsoup-working repository.
+
+    Builds a directory-tree preview of the jsoup-working folder, sends it to
+    the LLM via TEST_FILE_IDENTIFICATION_PROMPT, and returns the raw response.
+    The response is expected to be a JSON object with the schema
+    ``{"test_files": [str], "test_classes": [str]}``.
+
+    Returns:
+        The raw LLM response string.
+
+    Raises:
+        RuntimeError: If the jsoup-working directory does not exist.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    jsoup_repo_path = repo_root / "jsoup-working"
+
+    if not jsoup_repo_path.exists():
+        raise RuntimeError(f"Could not find repository path: {jsoup_repo_path}")
+
+    structure = _build_repo_structure(jsoup_repo_path)
+    prompt_chain = TEST_FILE_IDENTIFICATION_PROMPT | get_langchain_ollama_llm()
+    return prompt_chain.invoke(
+        {
+            "structure": structure,
+        }
+    )
+
+def llm_identify_methods_in_file(file_path):
+    """
+    Ask the LLM to identify high-priority methods in a Java source file.
+
+    Reads the file at ``file_path``, builds a prompt via METHOD_EXTRACTION_PROMPT,
+    and invokes the LangChain LLM chain. Returns the raw response string from the
+    model, which should be a JSON object matching the schema
+    ``{"file": str, "methods": [str]}``.
+
+    Args:
+        file_path: Absolute or relative path to the Java file to analyse.
+
+    Returns:
+        The raw LLM response string (expected to contain a JSON object).
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    path = Path(file_path)
+
+    try:
+        relative_path = path.relative_to(repo_root)
+    except ValueError:
+        relative_path = path
+
+    file_contents = path.read_text(encoding="utf-8", errors="replace")
+    prompt_chain = METHOD_EXTRACTION_PROMPT | get_langchain_ollama_llm()
+    return prompt_chain.invoke(
+        {
+            "relative_path": str(relative_path),
+            "file_contents": file_contents,
+        }
+    )
+
+def llm_identify_statements_in_methods(file_path, methods):
+    """
+    Ask the LLM to select instrumentation points inside each of the given methods.
+
+    For each method in ``methods``, the LLM chooses at least one statement and
+    returns its 1-based line number together with the exact statement text.
+    The raw response should match the schema
+    ``{"file": str, "plans": [{"method": str, "line_number": int, "target_statement": str}]}``.
+
+    Args:
+        file_path: Absolute or relative path to the Java file that contains the methods.
+        methods: List of method name strings previously identified by the LLM.
+
+    Returns:
+        The raw LLM response string (expected to contain a JSON object).
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    path = Path(file_path)
+
+    try:
+        relative_path = path.relative_to(repo_root)
+    except ValueError:
+        relative_path = path
+
+    file_contents = path.read_text(encoding="utf-8", errors="replace")
+    prompt_chain = STATEMENT_SELECTION_PROMPT | get_langchain_ollama_llm()
+    return prompt_chain.invoke(
+        {
+            "relative_path": str(relative_path),
+            "methods_json": json.dumps(methods),
+            "file_contents": file_contents,
+        }
+    )
+
+def _extract_json_object(text):
+    """
+    Extract the first JSON object from an arbitrary text string.
+
+    LLM responses often include prose or markdown fences around the JSON payload.
+    This function strips that wrapper and returns only the raw JSON object string.
+
+    Args:
+        text: Raw text that contains (or is) a JSON object.
+
+    Returns:
+        A string containing the JSON object.
+
+    Raises:
+        ValueError: If no JSON object can be found in the input text.
+    """
+    text = text.strip()
+    if text.startswith("{"):
+        return text
+
+    match = re.search(r"\{[\s\S]*\}", text)
+    if match:
+        return match.group(0)
+
+    raise ValueError("Could not find JSON object in LLM response")
+
+def _parse_methods_from_response(response):
+    """
+    Parse and normalise the list of method names from an LLM method-extraction response.
+
+    Extracts the JSON object from the raw response text and returns the ``methods``
+    array as a list of stripped, non-empty strings. Returns an empty list if the
+    field is missing or is not a list.
+
+    Args:
+        response: Raw text response from the LLM (may include markdown fencing).
+
+    Returns:
+        A list of method name strings. May be empty if the LLM found no methods.
+    """
+    parsed = json.loads(_extract_json_object(response))
+    methods = parsed.get("methods", [])
+    if not isinstance(methods, list):
+        return []
+
+    normalized = []
+    for method in methods:
+        if isinstance(method, str) and method.strip():
+            normalized.append(method.strip())
+
+    return normalized
+
+def _parse_instrumentation_plan(response):
+    """
+    Parse the instrumentation plan from an LLM statement-selection response.
+
+    Extracts the JSON object from the raw response text and returns the
+    ``plans`` array. Each element should be a dict with keys
+    ``method``, ``line_number``, and ``target_statement``. Returns an empty
+    list if the field is missing or is not a list. For backward compatibility,
+    also accepts ``instrumentation_plan``.
+
+    Args:
+        response: Raw text response from the LLM (may include markdown fencing).
+
+    Returns:
+        A list of dicts representing the instrumentation plan. May be empty.
+    """
+    parsed = json.loads(_extract_json_object(response))
+    plan = parsed.get("plans")
+    if plan is None:
+        plan = parsed.get("instrumentation_plan", [])
+    if not isinstance(plan, list):
+        return []
+
+    return plan
+
+def _build_repo_structure(repo_root):
+    """
+    Build a human-readable directory-tree string for the given repository root.
+
+    Walks the directory tree under ``repo_root`` and formats it as an indented
+    listing. Output is capped at STRUCTURE_PREVIEW_LIMIT lines to avoid
+    exceeding LLM context limits.
+
+    Args:
+        repo_root: A Path object pointing to the root of the repository.
+
+    Returns:
+        A newline-joined string representing the directory tree.
+    """
+    lines = []
+    root_name = repo_root.name
+
+    for current_dir, dir_names, file_names in os.walk(repo_root):
+        relative = Path(current_dir).relative_to(repo_root)
+        depth = len(relative.parts)
+        indent = "  " * depth
+
+        if depth == 0:
+            lines.append(f"{root_name}/")
+        else:
+            lines.append(f"{indent}{Path(current_dir).name}/")
+
+        dir_names.sort()
+        file_names.sort()
+
+        for file_name in file_names:
+            lines.append(f"{indent}  {file_name}")
+
+        if len(lines) >= STRUCTURE_PREVIEW_LIMIT:
+            lines.append("  ... (truncated)")
+            break
+
+    return "\n".join(lines)
+
 def _resolve_token_queue_test_file():
     """
     Locate PositionTest.java inside the jsoup-working directory.
+
+    Note:
+        The function name is kept for backward compatibility with earlier
+        debugging workflows that targeted TokenQueueTest.java.
 
     Used by the TOKEN_QUEUE_ONLY debug shortcut to run the pipeline against a
     single known test file instead of discovering all test files via the LLM.
@@ -616,7 +642,7 @@ if __name__ == "__main__":
     if TOKEN_QUEUE_ONLY:
         target = _resolve_token_queue_test_file()
         if target is None:
-            raise RuntimeError("Could not find TokenQueueTest.java inside jsoup-working/")
+            raise RuntimeError("Could not find PositionTest.java inside jsoup-working/")
         test_files = [target]
     else:
         test_files = run_pre_concurrency_analysis()
